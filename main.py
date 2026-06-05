@@ -3,239 +3,460 @@ import os
 import gradio as gr
 import requests
 import json
+import mysql.connector
+from datetime import datetime
 
-OLLAMA_SERVER_URL = "http://localhost:11434"  # Replace this with your actual Ollama server URL if different
-WHISPER_MODEL_DIR = "./whisper.cpp/models"  # Directory where whisper models are stored
+OLLAMA_SERVER_URL = "http://localhost:11434"
 
+# ------------------ LLM ------------------
+def summarize_with_model(context: str, text: str) -> str:
+    llm_model_name = "llama3.2:latest"
 
-def get_available_models() -> list[str]:
-    """
-    Retrieves a list of all available models from the Ollama server and extracts the model names.
+    prompt = f"""
+You are a professional meeting assistant.
 
-    Returns:
-        A list of model names available on the Ollama server.
-    """
-    response = requests.get(f"{OLLAMA_SERVER_URL}/api/tags")
-    if response.status_code == 200:
-        models = response.json()["models"]
-        llm_model_names = [model["model"] for model in models]  # Extract model names
-        return llm_model_names
-    else:
-        raise Exception(
-            f"Failed to retrieve models from Ollama server: {response.text}"
-        )
+Provide:
+1. Summary
+2. Key Points
+3. Action Items
 
+Context:
+{context if context else 'No context'}
 
-def get_available_whisper_models() -> list[str]:
-    """
-    Retrieves a list of available Whisper models based on downloaded .bin files in the whisper.cpp/models directory.
-    Filters out test models and only includes official Whisper models (e.g., base, small, medium, large).
-
-    Returns:
-        A list of available Whisper model names (e.g., 'base', 'small', 'medium', 'large-V3').
-    """
-    # List of acceptable official Whisper models
-    valid_models = ["base", "small", "medium", "large", "large-V3"]
-
-    # Get the list of model files in the models directory
-    model_files = [f for f in os.listdir(WHISPER_MODEL_DIR) if f.endswith(".bin")]
-
-    # Filter out test models and models that aren't in the valid list
-    whisper_models = [
-        os.path.splitext(f)[0].replace("ggml-", "")
-        for f in model_files
-        if any(valid_model in f for valid_model in valid_models) and "test" not in f
-    ]
-
-    # Remove any potential duplicates
-    whisper_models = list(set(whisper_models))
-
-    return whisper_models
-
-
-def summarize_with_model(llm_model_name: str, context: str, text: str) -> str:
-    """
-    Uses a specified model on the Ollama server to generate a summary.
-    Handles streaming responses by processing each line of the response.
-
-    Args:
-        llm_model_name (str): The name of the model to use for summarization.
-        context (str): Optional context for the summary, provided by the user.
-        text (str): The transcript text to summarize.
-
-    Returns:
-        str: The generated summary text from the model.
-    """
-    prompt = f"""You are given a transcript from a meeting, along with some optional context.
-    
-    Context: {context if context else 'No additional context provided.'}
-    
-    The transcript is as follows:
-    
-    {text}
-    
-    Please summarize the transcript."""
-
-    headers = {"Content-Type": "application/json"}
-    data = {"model": llm_model_name, "prompt": prompt}
+Transcript:
+{text}
+"""
 
     response = requests.post(
-        f"{OLLAMA_SERVER_URL}/api/generate", json=data, headers=headers, stream=True
+        f"{OLLAMA_SERVER_URL}/api/generate",
+        json={"model": llm_model_name, "prompt": prompt},
+        stream=True,
+        timeout=60
     )
 
-    if response.status_code == 200:
-        full_response = ""
-        try:
-            # Process the streaming response line by line
-            for line in response.iter_lines():
-                if line:
-                    # Decode each line and parse it as a JSON object
-                    decoded_line = line.decode("utf-8")
-                    json_line = json.loads(decoded_line)
-                    # Extract the "response" part from each JSON object
-                    full_response += json_line.get("response", "")
-                    # If "done" is True, break the loop
-                    if json_line.get("done", False):
-                        break
-            return full_response
-        except json.JSONDecodeError:
-            print("Error: Response contains invalid JSON data.")
-            return f"Failed to parse the response from the server. Raw response: {response.text}"
-    else:
-        raise Exception(
-            f"Failed to summarize with model {llm_model_name}: {response.text}"
-        )
+    full_response = ""
+
+    for line in response.iter_lines():
+        if line:
+            json_line = json.loads(line.decode("utf-8"))
+
+            full_response += json_line.get(
+                "response",
+                ""
+            )
+
+            if json_line.get("done", False):
+                break
+
+    return full_response
 
 
+# ------------------ AUDIO ------------------
 def preprocess_audio_file(audio_file_path: str) -> str:
-    """
-    Converts the input audio file to a WAV format with 16kHz sample rate and mono channel.
 
-    Args:
-        audio_file_path (str): Path to the input audio file.
+    output_wav_file = (
+        f"{os.path.splitext(audio_file_path)[0]}_converted.wav"
+    )
 
-    Returns:
-        str: The path to the preprocessed WAV file.
-    """
-    output_wav_file = f"{os.path.splitext(audio_file_path)[0]}_converted.wav"
+    cmd = (
+        f'ffmpeg -y -i "{audio_file_path}" '
+        f'-ar 16000 -ac 1 "{output_wav_file}"'
+    )
 
-    # Ensure ffmpeg converts to 16kHz sample rate and mono channel
-    cmd = f'ffmpeg -y -i "{audio_file_path}" -ar 16000 -ac 1 "{output_wav_file}"'
-    subprocess.run(cmd, shell=True, check=True)
+    subprocess.run(
+        cmd,
+        shell=True,
+        check=True
+    )
 
     return output_wav_file
 
 
-def translate_and_summarize(
-    audio_file_path: str, context: str, whisper_model_name: str, llm_model_name: str
-) -> tuple[str, str]:
-    """
-    Translates the audio file into text using the whisper.cpp model and generates a summary using Ollama.
-    Also provides the transcript file for download.
+# ------------------ DB ------------------
+def save_to_db(filename, summary, transcript):
 
-    Args:
-        audio_file_path (str): Path to the input audio file.
-        context (str): Optional context to include in the summary.
-        whisper_model_name (str): Whisper model to use for audio-to-text conversion.
-        llm_model_name (str): Model to use for summarizing the transcript.
-
-    Returns:
-        tuple[str, str]: A tuple containing the summary and the path to the transcript file for download.
-    """
-    output_file = "output.txt"
-
-    print("Processing audio file:", audio_file_path)
-
-    # Convert the input file to WAV format if necessary
-    audio_file_wav = preprocess_audio_file(audio_file_path)
-
-    print("Audio preprocessed:", audio_file_wav)
-
-    # Call the whisper.cpp binary
-    whisper_command = f'./whisper.cpp/main -m ./whisper.cpp/models/ggml-{whisper_model_name}.bin -f "{audio_file_wav}" > {output_file}'
-    subprocess.run(whisper_command, shell=True, check=True)
-
-    print("Whisper.cpp executed successfully")
-
-    # Read the output from the transcript
-    with open(output_file, "r") as f:
-        transcript = f.read()
-
-    # Save the transcript to a downloadable file
-    transcript_file = "transcript.txt"
-    with open(transcript_file, "w") as transcript_f:
-        transcript_f.write(transcript)
-
-    # Generate summary from the transcript using Ollama's model
-    summary = summarize_with_model(llm_model_name, context, transcript)
-
-    # Clean up temporary files
-    os.remove(audio_file_wav)
-    os.remove(output_file)
-
-    # Return the downloadable link for the transcript and the summary text
-    return summary, transcript_file
-
-
-# Gradio interface
-def gradio_app(
-    audio, context: str, whisper_model_name: str, llm_model_name: str
-) -> tuple[str, str]:
-    """
-    Gradio application to handle file upload, model selection, and summary generation.
-
-    Args:
-        audio: The uploaded audio file.
-        context (str): Optional context provided by the user.
-        whisper_model_name (str): The selected Whisper model name.
-        llm_model_name (str): The selected language model for summarization.
-
-    Returns:
-        tuple[str, str]: A tuple containing the summary text and a downloadable transcript file.
-    """
-    return translate_and_summarize(audio, context, whisper_model_name, llm_model_name)
-
-
-# Main function to launch the Gradio interface
-if __name__ == "__main__":
-    # Retrieve available models for Gradio dropdown input
-    ollama_models = get_available_models()  # Retrieve models from Ollama server
-    whisper_models = (
-        get_available_whisper_models()
-    )  # Dynamically detect downloaded Whisper models
-
-    # Ensure the first model is selected by default
-    iface = gr.Interface(
-        fn=gradio_app,
-        inputs=[
-            gr.Audio(type="filepath", label="Upload an audio file"),
-            gr.Textbox(
-                label="Context (optional)",
-                placeholder="Provide any additional context for the summary",
-            ),
-            gr.Dropdown(
-                choices=whisper_models,
-                label="Select a Whisper model for audio-to-text conversion",
-                value=whisper_models[0],
-            ),
-            gr.Dropdown(
-                choices=ollama_models,
-                label="Select a model for summarization",
-                value=ollama_models[0] if ollama_models else None,
-            ),
-        ],
-        outputs=[
-            gr.Textbox(
-                label="Summary",
-                show_copy_button=True,
-            ),  # Display the summary generated by the Ollama model
-            gr.File(
-                label="Download Transcript"
-            ),  # Provide the transcript as a downloadable file
-        ],
-        analytics_enabled=False,
-        title="Meeting Summarizer",
-        description="Upload an audio file of a meeting and get a summary of the key concepts discussed.",
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="system",
+        database="meeting_db"
     )
 
-    iface.launch(debug=True)
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        INSERT INTO meetings
+        (filename, summary, transcript)
+        VALUES (%s, %s, %s)
+        """,
+        (filename, summary, transcript)
+    )
+
+    conn.commit()
+    conn.close()
+
+
+# ------------------ HISTORY ------------------
+def get_history_list():
+
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="system",
+        database="meeting_db"
+    )
+
+    cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT id, filename FROM meetings ORDER BY id DESC"
+    )
+
+    rows = cursor.fetchall()
+
+    conn.close()
+
+    return gr.update(
+        choices=[
+            (f"{r[1]} (ID: {r[0]})", r[0])
+            for r in rows
+        ],
+        visible=True
+    )
+
+
+def get_meeting_details(meeting_id):
+
+    conn = mysql.connector.connect(
+        host="localhost",
+        user="root",
+        password="system",
+        database="meeting_db"
+    )
+
+    cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT summary, transcript
+        FROM meetings
+        WHERE id=%s
+        """,
+        (meeting_id,)
+    )
+
+    row = cursor.fetchone()
+
+    conn.close()
+
+    return row if row else (
+        "No summary",
+        "No transcript"
+    )
+
+
+# ------------------ MAIN ------------------
+def process_audio(audio_file_path, context):
+
+    if not audio_file_path:
+        return "Upload or record audio first", ""
+
+    # TIMESTAMP
+    timestamp = datetime.now().strftime(
+        "%Y-%m-%d_%H-%M-%S"
+    )
+
+    original_name = os.path.basename(
+        audio_file_path
+    )
+
+    # CHECK RECORDED OR UPLOADED
+    if original_name.startswith("audio"):
+        new_filename = (
+            f"{timestamp}_recorded.wav"
+        )
+    else:
+        new_filename = (
+            f"{timestamp}_{original_name}"
+        )
+
+    new_path = os.path.join(
+        os.path.dirname(audio_file_path),
+        new_filename
+    )
+
+    os.rename(
+        audio_file_path,
+        new_path
+    )
+
+    # AUDIO PREPROCESSING
+    audio_file_wav = preprocess_audio_file(
+        new_path
+    )
+
+    output_name = os.path.splitext(
+        new_path
+    )[0]
+
+    # WHISPER TRANSCRIPTION
+    subprocess.run([
+        "whisper.cpp\\Release\\whisper-cli.exe",
+        "-m",
+        "whisper.cpp\\models\\ggml-base.bin",
+        audio_file_wav,
+        "-otxt",
+        "-of",
+        output_name,
+        "-nt"
+    ], check=True)
+
+    # READ TRANSCRIPT
+    with open(
+        f"{output_name}.txt",
+        "r",
+        encoding="utf-8"
+    ) as f:
+
+        transcript = f.read()
+
+    # GENERATE SUMMARY
+    summary = summarize_with_model(
+        context,
+        transcript
+    )
+
+    # SAVE TO DB
+    save_to_db(
+        new_filename,
+        summary,
+        transcript
+    )
+
+    return summary, transcript
+
+
+# ------------------ UI ------------------
+with gr.Blocks(css="""
+#submit_btn, #history_btn {
+    background-color: orange !important;
+    color: white !important;
+    font-weight: bold;
+}
+
+.copy_icon {
+    min-width: 32px !important;
+    background: white !important;
+    border: none !important;
+    font-size: 16px !important;
+    cursor: pointer;
+}
+
+.copy_icon:hover {
+    background: #f2f2f2 !important;
+    border-radius: 6px;
+}
+
+.download_btn {
+    background-color: orange !important;
+    color: white !important;
+    border-radius: 6px !important;
+    padding: 6px 10px !important;
+    font-size: 13px !important;
+}
+""") as iface:
+
+    gr.Markdown(
+        "## AI POWERED MEETING SUMMARIZER"
+    )
+
+    with gr.Row():
+
+        # LEFT SIDE
+        with gr.Column():
+
+            audio_input = gr.Audio(
+                type="filepath",
+                label="Audio"
+            )
+
+            context_input = gr.Textbox(
+                label="Context"
+            )
+
+            submit_btn = gr.Button(
+                "Submit",
+                elem_id="submit_btn"
+            )
+
+            history_btn = gr.Button(
+                "View History",
+                elem_id="history_btn"
+            )
+
+            history_dropdown = gr.Dropdown(
+                label="Select Meeting",
+                choices=[],
+                visible=False
+            )
+
+        # RIGHT SIDE
+        with gr.Column():
+
+            # SUMMARY
+            with gr.Group():
+
+                with gr.Row():
+
+                    gr.Markdown("## Summary")
+
+                    copy_summary_btn = gr.Button(
+                        "Copy",
+                        elem_classes="copy_icon"
+                    )
+
+                summary_output = gr.Textbox(
+                    lines=5,
+                    max_lines=5
+                )
+
+                download_summary_btn = gr.Button(
+                    "⬇ Download Summary",
+                    elem_classes="download_btn"
+                )
+
+            # TRANSCRIPT
+            with gr.Group():
+
+                with gr.Row():
+
+                    gr.Markdown("## Transcript")
+
+                    copy_transcript_btn = gr.Button(
+                        "Copy",
+                        elem_classes="copy_icon"
+                    )
+
+                transcript_output = gr.Textbox(
+                    lines=5,
+                    max_lines=5
+                )
+
+                download_transcript_btn = gr.Button(
+                    "⬇ Download Transcript",
+                    elem_classes="download_btn"
+                )
+
+    # ---------------- ACTIONS ----------------
+
+    # PROCESS AUDIO
+    submit_btn.click(
+        process_audio,
+        inputs=[
+            audio_input,
+            context_input
+        ],
+        outputs=[
+            summary_output,
+            transcript_output
+        ]
+    )
+
+    # VIEW HISTORY
+    history_btn.click(
+        get_history_list,
+        outputs=history_dropdown
+    )
+
+    # LOAD HISTORY ITEM
+    history_dropdown.change(
+        get_meeting_details,
+        inputs=history_dropdown,
+        outputs=[
+            summary_output,
+            transcript_output
+        ]
+    )
+
+    # COPY SUMMARY
+    copy_summary_btn.click(
+        None,
+        inputs=[summary_output],
+        outputs=[],
+        js="""
+        (text) => {
+            navigator.clipboard.writeText(text);
+        }
+        """
+    )
+
+    # COPY TRANSCRIPT
+    copy_transcript_btn.click(
+        None,
+        inputs=[transcript_output],
+        outputs=[],
+        js="""
+        (text) => {
+            navigator.clipboard.writeText(text);
+        }
+        """
+    )
+
+    # DOWNLOAD SUMMARY
+    download_summary_btn.click(
+        None,
+        inputs=[summary_output],
+        outputs=[],
+        js="""
+        (text) => {
+
+            const blob = new Blob(
+                [text],
+                { type: "text/plain" }
+            );
+
+            const url = window.URL.createObjectURL(blob);
+
+            const a = document.createElement("a");
+
+            a.href = url;
+            a.download = "summary.txt";
+
+            a.click();
+
+            window.URL.revokeObjectURL(url);
+        }
+        """
+    )
+
+    # DOWNLOAD TRANSCRIPT
+    download_transcript_btn.click(
+        None,
+        inputs=[transcript_output],
+        outputs=[],
+        js="""
+        (text) => {
+
+            const blob = new Blob(
+                [text],
+                { type: "text/plain" }
+            );
+
+            const url = window.URL.createObjectURL(blob);
+
+            const a = document.createElement("a");
+
+            a.href = url;
+            a.download = "transcript.txt";
+
+            a.click();
+
+            window.URL.revokeObjectURL(url);
+        }
+        """
+    )
+
+
+# ---------------- LAUNCH ----------------
+iface.launch(debug=True)
